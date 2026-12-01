@@ -65,7 +65,16 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         predicted_logits_1d = predicted_logits_1d.clone().contiguous()
         predicted_logits = predicted_logits_1d.view_as(target)
         predicted_logits[target_mask] = 0.0
-        # All reduce is needed to get the chunks from other GPUs.
+        vocab_size = partition_vocab_size * world_size
+        if label_smoothing > 0:
+            assert 1.0 > label_smoothing > 0.0
+            # Smoothing assigns alpha / (V - 1) to every non-target class. Mix
+            # the target logit with the global mean logit before log-sum-exp.
+            smoothing = label_smoothing * vocab_size / (vocab_size - 1)
+            predicted_logits.mul_(1.0 - smoothing).add_(
+                vocab_parallel_logits.mean(dim=-1), alpha=smoothing / world_size
+            )
+        # Sum the target contribution and each shard's share of the global mean.
         torch.distributed.all_reduce(
             predicted_logits,
             op=torch.distributed.ReduceOp.SUM,
@@ -85,27 +94,8 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         # Loss = log(sum(exp(logits))) - predicted-logit.
         loss = torch.log(sum_exp_logits) - predicted_logits
 
-        # Normalize and optionally smooth logits
+        # Normalize the logits for the backward pass.
         exp_logits.div_(sum_exp_logits.unsqueeze(dim=-1))
-
-        vocab_size = exp_logits.size(-1)
-        if label_smoothing > 0:
-            r"""
-            We'd like to assign 1 / (K - 1) probability mass to every index that is not the ground truth.
-            = (1 - alpha) * y_gt + alpha * mean(y_{i for i != gt})
-            = (1 - alpha) * y_gt + (alpha / (K - 1)) * \sum_{i != gt} y_i
-            = ((K - 1) * (1 - alpha) / (K - 1)) * y_gt + (alpha / (K - 1)) * \sum_{i != gt} y_i
-            = (K * (1 - alpha) - 1) / (K - 1)) * y_gt  + (alpha / (K - 1)) * \sum_{i} y_i
-            = (1 - (alpha * K) / (K - 1)) * y_gt + ( (alpha * K) / (K - 1) ) * \sum_{i} y_i / K
-            From: https://github.com/NVIDIA/NeMo/blob/main/nemo/collections/common/losses/smoothed_cross_entropy.py
-            """
-            assert 1.0 > label_smoothing > 0.0
-            smoothing = label_smoothing * vocab_size / (vocab_size - 1)
-
-            # Exp logits at this point are normalized probabilities. So we can just take the log to get log-probs.
-            log_probs = torch.log(exp_logits)
-            mean_log_probs = log_probs.mean(dim=-1)
-            loss = (1.0 - smoothing) * loss - smoothing * mean_log_probs
 
         ctx.label_smoothing, ctx.vocab_size = label_smoothing, vocab_size
         local_acc = exp_logits.argmax(-1) == masked_target
@@ -140,7 +130,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
             smoothing = label_smoothing * vocab_size / (vocab_size - 1)
             grad_2d[arange_1d, masked_target_1d] -= (1.0 - smoothing) * softmax_update
             average_grad = 1 / vocab_size
-            grad_2d[arange_1d, :] -= smoothing * average_grad
+            grad_2d.sub_(smoothing * average_grad)
         else:
             grad_2d[arange_1d, masked_target_1d] -= softmax_update
 
