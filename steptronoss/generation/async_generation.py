@@ -3,7 +3,8 @@ import multiprocessing as mp
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable
-from queue import Empty, Queue
+from concurrent.futures import Future
+from queue import Queue
 from typing import Any, NoReturn
 from uuid import uuid4
 
@@ -12,19 +13,32 @@ from tqdm import tqdm
 
 from steptronoss.exp.rl import EnvTrajectory
 from steptronoss.generation.base_generatable import GenableItem, TrainableItem
-from steptronoss.utils import run_async
 
 
 class SingleGenerationController:
     def __init__(self):
-        self.input_queue = Queue()
-
-        def run_gen():
-            run_async(self._generate_loop())
-
-        self._alive = True
-        self._worker = threading.Thread(target=run_gen, daemon=True)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._readers: set[Queue] = set()
+        ready = Future()
+        self._worker = threading.Thread(target=self._run, args=(ready,), daemon=True)
         self._worker.start()
+        self._loop, self._inbox = ready.result()
+
+    def _run(self, ready: Future):
+        try:
+            # asyncio.run cancels and drains outstanding generations on shutdown.
+            asyncio.run(self._generate_loop(ready))
+        except BaseException as exc:
+            if ready.done():
+                raise
+            ready.set_exception(exc)
+        finally:
+            # Cancelled tasks will never deliver a callback to generate().
+            with self._lock:
+                self._closed = True
+                for reader in self._readers:
+                    reader.put(None)
 
     @staticmethod
     async def work_on_item(item: GenableItem, callback, for_train) -> NoReturn:
@@ -49,12 +63,20 @@ class SingleGenerationController:
         self, gen_items: list[GenableItem], for_train: bool = False
     ) -> Iterable[tuple[GenableItem, list[EnvTrajectory] | Any]]:
         out_queue = Queue()
-        for item in gen_items:
-            self.input_queue.put((item, lambda a, b: out_queue.put((a, b)), for_train))
+        with self._lock:
+            self._readers.add(out_queue)
+        try:
+            for item in gen_items:
+                self.submit_with_callback(item, for_train, lambda a, b: out_queue.put((a, b)))
 
-        for _item in gen_items:
-            output = out_queue.get()
-            yield output
+            for _item in gen_items:
+                output = out_queue.get()
+                if output is None:
+                    raise RuntimeError("Generation worker shut down before the batch completed")
+                yield output
+        finally:
+            with self._lock:
+                self._readers.discard(out_queue)
 
     def submit_with_callback(
         self,
@@ -65,35 +87,31 @@ class SingleGenerationController:
     ) -> NoReturn:
         if callback is None:
             callback = print
-        if task_meta:
-            genable.meta.update(task_meta)
-        # genable.meta["async_gen_callback"] = callback
-        self.input_queue.put((genable, callback, for_train))
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Generation worker has shut down")
+            if task_meta:
+                genable.meta.update(task_meta)
+            self._loop.call_soon_threadsafe(self._inbox.put_nowait, (genable, callback, for_train))
 
-    async def _generate_loop(self):
-        tasks = []
-        while self._alive:
-            while True:
-                try:
-                    task = self.input_queue.get_nowait()
-                    tasks.append(asyncio.create_task(self.work_on_item(*task)))
-                except Empty:
-                    break
-
-            if tasks:
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    await task
-                tasks = list(pending)
-            else:
-                await asyncio.sleep(1)
-        for t in tasks:
-            if isinstance(t, asyncio.Task):
-                t.cancel()
+    async def _generate_loop(self, ready: Future):
+        inbox = asyncio.Queue()
+        ready.set_result((asyncio.get_running_loop(), inbox))
+        # Admission is controlled by the parent. Keep accepting submitted
+        # work even if every previous generation is waiting on a response.
+        tasks = set()
+        while (item := await inbox.get()) is not None:
+            task = asyncio.create_task(self.work_on_item(*item))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
 
     def shutdown(self):
-        self._alive = False
-        self._worker.join()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._loop.call_soon_threadsafe(self._inbox.put_nowait, None)
+        if threading.current_thread() is not self._worker:
+            self._worker.join()
 
 
 def _generation_worker_process(input_queue: mp.Queue, result_queue: mp.Queue) -> None:
@@ -103,6 +121,7 @@ def _generation_worker_process(input_queue: mp.Queue, result_queue: mp.Queue) ->
         try:
             task = input_queue.get()
             if task is None:
+                worker.shutdown()
                 break
 
             item, task_id, for_train = task

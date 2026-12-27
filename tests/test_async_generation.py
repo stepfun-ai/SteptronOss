@@ -1,5 +1,6 @@
 import asyncio
 import multiprocessing as mp
+import threading
 import time
 from queue import Queue
 
@@ -190,3 +191,85 @@ def test_generation_controller_max_concurrent_genables_limits_global_inflight():
     finally:
         controller.shutdown()
         manager.shutdown()
+
+
+class WaitingGenable(GenableItem):
+    def __init__(self):
+        super().__init__()
+        self.started = threading.Event()
+        self.finished = threading.Event()
+
+    async def generate(self):
+        self.release = asyncio.Event()
+        self.loop = asyncio.get_running_loop()
+        self.started.set()
+        try:
+            await self.release.wait()
+        finally:
+            self.finished.set()
+
+
+def test_single_worker_accepts_arrivals_while_another_rollout_is_waiting():
+    worker = async_generation.SingleGenerationController()
+    first = WaitingGenable()
+    quick = Queue()
+    try:
+        worker.submit_with_callback(first, callback=lambda *_: None)
+        assert first.started.wait(5)
+        worker.submit_with_callback(FakeGeneratable(), callback=lambda _, result: quick.put(result))
+        assert quick.get(timeout=2) == {"ok": True}
+        assert not first.finished.is_set()
+    finally:
+        if first.started.is_set() and not first.finished.is_set():
+            first.loop.call_soon_threadsafe(first.release.set)
+        worker.shutdown()
+
+
+def test_single_worker_shutdown_cancels_waiting_rollout():
+    worker = async_generation.SingleGenerationController()
+    first = WaitingGenable()
+    outcome = Queue()
+
+    def read_batch():
+        try:
+            outcome.put(list(worker.generate([first])))
+        except RuntimeError as error:
+            outcome.put(error)
+
+    reader = threading.Thread(target=read_batch, daemon=True)
+    reader.start()
+    assert first.started.wait(5)
+    stopper = threading.Thread(target=worker.shutdown, daemon=True)
+    stopper.start()
+    try:
+        stopper.join(timeout=2)
+        assert not stopper.is_alive()
+        assert first.finished.is_set()
+        reader.join(timeout=2)
+        assert not reader.is_alive()
+        assert isinstance(outcome.get_nowait(), RuntimeError)
+        with pytest.raises(RuntimeError, match="shut down"):
+            worker.submit_with_callback(FakeGeneratable())
+    finally:
+        if stopper.is_alive():
+            first.loop.call_soon_threadsafe(first.release.set)
+            stopper.join(timeout=5)
+
+
+def test_single_worker_batch_api_after_callback():
+    worker = async_generation.SingleGenerationController()
+    try:
+        replies = Queue()
+        worker.submit_with_callback(
+            FakeGeneratable(),
+            task_meta={"prompt": 42},
+            callback=lambda item, result: replies.put((item.meta, result)),
+        )
+        assert replies.get(timeout=5) == ({"prompt": 42}, {"ok": True})
+        good, bad = FakeTrainable(), FakeGeneratable()
+        results = dict(worker.generate([good, bad], for_train=True))
+        assert results[good][0].can_be_trained
+        assert isinstance(results[bad], RuntimeError)
+    finally:
+        worker.shutdown()
+    worker.shutdown()
