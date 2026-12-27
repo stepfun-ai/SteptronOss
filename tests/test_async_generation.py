@@ -289,3 +289,91 @@ def test_single_worker_reports_cancelled_item_and_keeps_serving():
         assert replies.get(timeout=2) == {"ok": True}
     finally:
         worker.shutdown()
+
+
+class HeldRequest(GenableItem):
+    def __init__(self, started, release):
+        super().__init__()
+        self.started = started
+        self.release = release
+
+    async def generate(self):
+        self.started.set()
+        while not self.release.is_set():
+            await asyncio.sleep(0.01)
+        return "slow"
+
+
+def _start_batch(controller, items):
+    replies = Queue()
+
+    def collect():
+        try:
+            replies.put([value for _, value in controller.generate(items)])
+        except RuntimeError as error:
+            replies.put(error)
+
+    threading.Thread(target=collect, daemon=True).start()
+    return replies
+
+
+def test_overlapping_batches_keep_their_own_callbacks():
+    with mp.Manager() as manager:
+        started, release = manager.Event(), manager.Event()
+        controller = GenerationController(num_workers=1, max_concurrent_genables=2)
+        try:
+            first = _start_batch(controller, [HeldRequest(started, release)])
+            assert started.wait(15)
+            second = _start_batch(controller, [FakeGeneratable()])
+            assert second.get(timeout=5) == [{"ok": True}]
+            release.set()
+            assert first.get(timeout=5) == ["slow"]
+        finally:
+            release.set()
+            controller.shutdown()
+
+
+def test_parent_shutdown_wakes_batch_reader_and_callback_thread():
+    with mp.Manager() as manager:
+        started, release = manager.Event(), manager.Event()
+        controller = GenerationController(num_workers=1, max_concurrent_genables=1)
+        try:
+            pending = _start_batch(controller, [HeldRequest(started, release), FakeGeneratable()])
+            assert started.wait(15)
+            controller.shutdown()
+            assert isinstance(pending.get(timeout=2), RuntimeError)
+            assert not controller.callback_thread.is_alive()
+            for queue in (controller.input_queue, controller.result_queue):
+                with pytest.raises(ValueError, match="closed"):
+                    queue.get_nowait()
+            assert not controller.callback_map
+            assert not controller._pending_submissions
+            assert not controller._inflight_task_ids
+            with pytest.raises(RuntimeError, match="shut down"):
+                controller.submit_with_callback(FakeGeneratable())
+        finally:
+            release.set()
+            controller.shutdown()
+
+
+def test_task_id_can_only_be_reused_after_its_callback_is_dispatched():
+    with mp.Manager() as manager:
+        started, release = manager.Event(), manager.Event()
+        controller = GenerationController(num_workers=1, max_concurrent_genables=1)
+        replies = Queue()
+
+        def collect(_item, value):
+            replies.put(value)
+
+        try:
+            controller.submit_with_callback(HeldRequest(started, release), callback=collect, task_id="job")
+            assert started.wait(15)
+            with pytest.raises(ValueError, match="job"):
+                controller.submit_with_callback(FakeGeneratable(), callback=collect, task_id="job")
+            release.set()
+            assert replies.get(timeout=5) == "slow"
+            controller.submit_with_callback(FakeGeneratable(), callback=collect, task_id="job")
+            assert replies.get(timeout=5) == {"ok": True}
+        finally:
+            release.set()
+            controller.shutdown()

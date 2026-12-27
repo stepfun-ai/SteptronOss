@@ -15,6 +15,26 @@ from steptronoss.exp.rl import EnvTrajectory
 from steptronoss.generation.base_generatable import GenableItem, TrainableItem
 
 
+def _generate_batch(gen_items, for_train, submit, lock, readers):
+    """Keep each caller's result stream separate and wake it on shutdown."""
+    out_queue = Queue()
+    with lock:
+        readers.add(out_queue)
+    try:
+        # Use the controller's unique IDs. Batch-local indices collide when
+        # a second caller starts before the first batch has finished.
+        for item in gen_items:
+            submit(item, for_train, lambda a, b: out_queue.put((a, b)))
+        for _ in gen_items:
+            output = out_queue.get()
+            if output is None:
+                raise RuntimeError("Generation worker shut down before the batch completed")
+            yield output
+    finally:
+        with lock:
+            readers.discard(out_queue)
+
+
 class SingleGenerationController:
     def __init__(self):
         self._lock = threading.Lock()
@@ -66,21 +86,7 @@ class SingleGenerationController:
     def generate(
         self, gen_items: list[GenableItem], for_train: bool = False
     ) -> Iterable[tuple[GenableItem, list[EnvTrajectory] | Any]]:
-        out_queue = Queue()
-        with self._lock:
-            self._readers.add(out_queue)
-        try:
-            for item in gen_items:
-                self.submit_with_callback(item, for_train, lambda a, b: out_queue.put((a, b)))
-
-            for _item in gen_items:
-                output = out_queue.get()
-                if output is None:
-                    raise RuntimeError("Generation worker shut down before the batch completed")
-                yield output
-        finally:
-            with self._lock:
-                self._readers.discard(out_queue)
+        yield from _generate_batch(gen_items, for_train, self.submit_with_callback, self._lock, self._readers)
 
     def submit_with_callback(
         self,
@@ -161,6 +167,7 @@ class GenerationController:
         self._pending_submissions: deque[tuple[GenableItem, str, bool]] = deque()
         self._inflight_task_ids: set[str] = set()
         self._state_lock = threading.Lock()
+        self._readers: set[Queue] = set()
         self._tqdm_disabled = False
         self._tqdm_total: int | None = None
         self._tqdm_desc = "Cumulative Completed"
@@ -197,15 +204,24 @@ class GenerationController:
 
     def _callback_loop(self):
         """在主进程的主线程中运行的回调处理循环"""
-        while self._alive:
-            task_id, item, result = self.result_queue.get()
+        while True:
+            message = self.result_queue.get()
+            if message is None:
+                # The last consumer owns close(), including callback-initiated shutdown.
+                self.result_queue.close()
+                return
+            task_id, item, result = message
             with self._state_lock:
+                if not self._alive:
+                    continue
                 assert task_id in self.callback_map
                 callback = self.callback_map.pop(task_id)
                 self._inflight_task_ids.discard(task_id)
                 self._dispatch_pending_locked()
             callback(item, result)
             with self._state_lock:
+                if not self._alive:
+                    continue
                 pbar = self._get_or_create_progress_bar_locked()
                 self._completed_count += 1
                 if pbar is not None:
@@ -244,22 +260,7 @@ class GenerationController:
     def generate(
         self, gen_items: list[GenableItem], for_train: bool = False
     ) -> Iterable[tuple[GenableItem, list[EnvTrajectory] | Any]]:
-        """批量生成方法（保持原有接口）"""
-        out_queue = Queue()
-        task_ids = list(range(len(gen_items)))
-
-        # 提交所有任务
-        for task_id, item in zip(task_ids, gen_items):
-            self.submit_with_callback(
-                item,
-                for_train,
-                lambda item, result, q=out_queue: q.put((item, result)),
-                task_id=task_id,
-            )
-
-        # 按提交顺序收集结果
-        for _ in gen_items:
-            yield out_queue.get()
+        yield from _generate_batch(gen_items, for_train, self.submit_with_callback, self._state_lock, self._readers)
 
     def submit_with_callback(
         self,
@@ -277,6 +278,10 @@ class GenerationController:
             task_id = str(uuid4())
 
         with self._state_lock:
+            if not self._alive:
+                raise RuntimeError("Generation controller has shut down")
+            if task_id in self.callback_map:
+                raise ValueError(f"Generation task ID {task_id!r} is already in use")
             # 保存回调函数（将在主线程执行）
             self.callback_map[task_id] = callback
             self._pending_submissions.append((genable, task_id, for_train))
@@ -284,19 +289,33 @@ class GenerationController:
 
     def shutdown(self):
         """关闭控制器"""
-        self._alive = False
+        with self._state_lock:
+            if not self._alive:
+                return
+            self._alive = False
+            for reader in self._readers:
+                reader.put(None)
+            self._pending_submissions.clear()
+            self._inflight_task_ids.clear()
+            self.callback_map.clear()
+            self._close_progress_bar_locked()
 
         # 发送退出信号给工作进程
         for _ in self.worker_processes:
             self.input_queue.put(None)
+        self.input_queue.close()
 
         # 等待工作进程结束
         for p in self.worker_processes:
             p.join(timeout=1)
             if p.is_alive():
                 p.terminate()
+                p.join(timeout=1)
 
-        # 等待回调线程结束
-        self.callback_thread.join(timeout=0.5)
-        with self._state_lock:
-            self._close_progress_bar_locked()
+        # Drain worker replies during shutdown, then release the blocked reader.
+        if self.callback_thread.is_alive():
+            self.result_queue.put(None)
+            if threading.current_thread() is not self.callback_thread:
+                self.callback_thread.join(timeout=0.5)
+        else:
+            self.result_queue.close()
