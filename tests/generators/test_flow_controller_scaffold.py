@@ -414,3 +414,68 @@ def test_fully_async_runtime_matches_simulator(monkeypatch):
     )
 
     assert runtime_batches == [list(snapshot.yielded_ids) for snapshot in simulated.yield_snapshots]
+
+
+@pytest.mark.parametrize("strategy", ["fully-async", "on-policy", "one-step-off"])
+@pytest.mark.parametrize("failed", [0, 1])
+def test_strict_generation_error_reaches_reader(monkeypatch, strategy, failed):
+    """The first failed rollout must wake the trainer, even with no complete batch."""
+    cfg = build_cfg(strategy)
+    assert not cfg.genable_allow_errors
+    cfg.max_concurrent_genables = 1
+    cfg.vllm_cfg.build_cli = lambda: DummyVLLMClient()
+    cfg.vllm_cfg.deploy_training_model = lambda model: None
+    monkeypatch.setattr(
+        "steptronoss.core.generators.flow_controller.GenerationController",
+        lambda **kw: ErrorGenerationController(error_ids={failed}, **kw),
+    )
+    controller = cfg.build_flow_controller()
+    controller.start(
+        dataloader=FakeNextable([FakeTrainableItem(i, 0.01) for i in range(2)]),
+        model=[],
+    )
+    result = Queue()
+
+    def read_batch():
+        try:
+            result.put(controller.get_train_samples())
+        except RuntimeError as exc:
+            result.put(exc)
+
+    reader = threading.Thread(target=read_batch, daemon=True)
+    reader.start()
+    reader.join(timeout=5)
+    assert not reader.is_alive(), "trainer still waiting after generation failed"
+    failure = result.get_nowait()
+    assert isinstance(failure, RuntimeError)
+    assert f"generation failed for {failed}" in str(failure)
+    assert controller.generator._workers[0].is_alive()
+    assert not controller.yielded_but_not_acked_train_samples
+    pending = controller.flow["pre_gen"].pending.values()
+    assert any(isinstance(item, FakeTrainableItem) and item.item_id == failed for item in pending)
+
+
+def test_ppo_broadcasts_strict_failure_before_raising(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from steptronoss.core.generators.flow_controller import RolloutGenerationError
+    from steptronoss.core.trainers import ppo_trainer
+
+    failure = RolloutGenerationError("rollout failed")
+    controller = SimpleNamespace(get_train_samples=Mock(side_effect=[failure, []]))
+    trainer = SimpleNamespace(flow_controller=controller, adapt_trajs_to_samples=Mock())
+    received = []
+
+    def broadcast(value, src_rank, group):
+        received.append(value)
+        return received[0]
+
+    monkeypatch.setattr(ppo_trainer, "broadcast_tensors", broadcast)
+    for rank in (0, 1):
+        monkeypatch.setattr(ppo_trainer, "PM", SimpleNamespace(world_rank=rank))
+        with pytest.raises(RolloutGenerationError, match="rollout failed"):
+            ppo_trainer.PPOTrainer.generate_trajectory(trainer)
+
+    assert received == [failure, []]
+    trainer.adapt_trajs_to_samples.assert_not_called()

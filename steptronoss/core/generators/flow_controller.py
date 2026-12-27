@@ -19,6 +19,10 @@ from steptronoss.timers import timeit
 from steptronoss.utils.rl_utils import PersistentFlow, PersistentQueue, PersistentSource
 
 
+class RolloutGenerationError(RuntimeError):
+    """A strict-mode rollout failed before the training batch was ready."""
+
+
 class FlowController(metaclass=ABCMeta):
     """How to use FlowController in trainer:
     self.controller = FlowController()
@@ -29,6 +33,23 @@ class FlowController(metaclass=ABCMeta):
         models.train_on(sample)
 
     """
+
+    def _store_rollout_locked(self, genable: GenableItem, generated: list[EnvTrajectory] | Exception):
+        if isinstance(generated, Exception):
+            if not self.cfg.genable_allow_errors:
+                # The callback thread serves every request. Leave the failed
+                # prompt pending for recovery and wake the trainer instead.
+                if self._generation_error is None:
+                    self._generation_error = generated
+                return
+            generated = []
+        self.flow["pre_train"].put(generated)
+        self.flow["pre_gen"].ack(genable.meta.pop("ack_pre_id"))
+
+    def _wait_for_rollouts_locked(self, count: int):
+        self._cv.wait_for(lambda: self._generation_error is not None or len(self.flow["pre_train"]) >= count)
+        if self._generation_error is not None:
+            raise RolloutGenerationError(str(self._generation_error)) from self._generation_error
 
     @abstractmethod
     def start(self):
@@ -55,6 +76,7 @@ class SimpleFlowController(FlowController):
         self.infer_weight_version = -1
         self.train_weight_version = -1
 
+        self._generation_error: Exception | None = None
         self.yielded_but_not_acked_train_samples = []
         self.source_exhausted = False
 
@@ -79,6 +101,7 @@ class SimpleFlowController(FlowController):
                 # pre_train Queue: --> [..., CanTrain(), R3, R2, CanTrain(), R1, R0]
                 pre_train=PersistentQueue(),
             )
+            self._cv = Condition(self.flow.lock)
             if state_dict:
                 self._load_state_dict(state_dict)
             Thread(target=self._generation_worker, daemon=True).start()
@@ -110,6 +133,9 @@ class SimpleFlowController(FlowController):
                 self.cfg.vllm_cfg.deploy_training_model(self.model)
 
             self.infer_weight_version = self.train_weight_version
+            if PM.world_rank == 0:
+                with self._cv:
+                    self._cv.notify_all()
 
     def _control_worker(self):
         """
@@ -124,12 +150,14 @@ class SimpleFlowController(FlowController):
             self.flow.meta.setdefault("scheduled-weight-version", -1)
 
         while 1:
-            if self.source_exhausted:
+            if self.source_exhausted or self._generation_error is not None:
                 return
             if self.flow.meta["scheduled-weight-version"] <= self.train_weight_version + 1:
                 version = max(self.flow.meta["scheduled-weight-version"], 0)
 
-                with self.flow.lock:
+                with self._cv:
+                    if self._generation_error is not None:
+                        return
                     self.flow["pre_gen"].put(PersistentFlow.Signal("need_version", version=version))
 
                     for _i in range(self.cfg.prompt_per_iter):
@@ -137,11 +165,13 @@ class SimpleFlowController(FlowController):
                             self.flow["pre_gen"].put(self.flow["source"].pop())
                         except StopIteration:
                             self.source_exhausted = True
+                            self._cv.notify_all()
                             return
 
                     self.flow["pre_gen"].put(PersistentFlow.Signal("train"))
 
                     self.flow.meta["scheduled-weight-version"] += 1
+                    self._cv.notify_all()
 
             time.sleep(1)
 
@@ -157,44 +187,41 @@ class SimpleFlowController(FlowController):
         active_counter = 0
         ack_id_gen_req_version = None
 
-        def flow_callback(genable: GenableItem, generated: dict):
+        def flow_callback(genable: GenableItem, generated: list[EnvTrajectory] | Exception):
             nonlocal active_counter
-            try:
-                if isinstance(generated, Exception):
-                    if not self.cfg.genable_allow_errors:
-                        raise generated
-                    else:  # ignore this
-                        generated = []
+            with self._cv:
+                try:
+                    self._store_rollout_locked(genable, generated)
+                finally:
+                    active_counter -= 1
+                    self._cv.notify_all()
 
-                with self.flow.lock:
-                    self.flow["pre_train"].put(generated)
-                    self.flow["pre_gen"].ack(genable.meta.pop("ack_pre_id"))
-            finally:
-                active_counter -= 1
-
-        while 1:
-            ack_id, data = self.flow["pre_gen"].get()
-            if isinstance(data, PersistentFlow.Signal):
-                if data.name == "need_version":
-                    while self.infer_weight_version < data["version"]:
-                        time.sleep(1)  # wait for new weight
-
-                    ack_id_gen_req_version = ack_id
-
-                elif data.name == "train":
-                    while active_counter:
-                        time.sleep(1)  # wait for all pending
-
-                    with self.flow.lock:
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._generation_error is not None or len(self.flow["pre_gen"]) > 0)
+                if self._generation_error is not None:
+                    return
+                ack_id, data = self.flow["pre_gen"].get()
+                if isinstance(data, PersistentFlow.Signal):
+                    if data.name == "need_version":
+                        while self._generation_error is None and self.infer_weight_version < data["version"]:
+                            self._cv.wait()
+                        ack_id_gen_req_version = ack_id
+                    elif data.name == "train":
+                        while self._generation_error is None and active_counter:
+                            self._cv.wait()
+                        if self._generation_error is not None:
+                            return
                         if ack_id_gen_req_version:
                             self.flow["pre_gen"].ack(ack_id_gen_req_version)
                         self.flow["pre_train"].put(data)
                         self.flow["pre_gen"].ack(ack_id)
+                        self._cv.notify_all()
+                    continue
 
-            else:
                 data.meta["ack_pre_id"] = ack_id
-                self.generator.submit_with_callback(data, for_train=True, callback=flow_callback)
                 active_counter += 1
+            self.generator.submit_with_callback(data, for_train=True, callback=flow_callback)
 
     def get_train_samples(self) -> list[EnvTrajectory]:
         """Get samples for single train iter, return of this function is also a train trigger."""
@@ -202,11 +229,15 @@ class SimpleFlowController(FlowController):
         self.sync_weight()
         trajectories = []
         if PM.world_rank == 0:
+            batch_ids = []
             while True:
-                ack_id, trajs = self.flow["pre_train"].get()
-                self.yielded_but_not_acked_train_samples.append(ack_id)
+                with self._cv:
+                    self._wait_for_rollouts_locked(1)
+                    ack_id, trajs = self.flow["pre_train"].get()
+                    batch_ids.append(ack_id)
 
                 if trajs == PersistentFlow.Signal("train"):
+                    self.yielded_but_not_acked_train_samples.extend(batch_ids)
                     break
                 else:
                     prompt_id = str(uuid4())
@@ -307,6 +338,7 @@ class FullyAsyncFlowController(FlowController):
         self.infer_weight_version = -1
         self.train_weight_version = -1
 
+        self._generation_error: Exception | None = None
         self.yielded_but_not_acked_train_samples = []
         self.running_genables: dict[str, dict] = {}
         self.source_exhausted = False
@@ -404,7 +436,9 @@ class FullyAsyncFlowController(FlowController):
 
         while True:
             with self._cv:
-                if self._can_advance_weight_locked():
+                # Even on failure the other ranks enter sync_weight before
+                # the trainer can broadcast the rollout error.
+                if self._generation_error is not None or self._can_advance_weight_locked():
                     self.train_weight_version += 1
                     self.flow.meta["scheduled-weight-version"] = self.train_weight_version
                     break
@@ -414,6 +448,8 @@ class FullyAsyncFlowController(FlowController):
     def _control_worker(self):
         while True:
             with self._cv:
+                if self._generation_error is not None:
+                    return
                 scheduled_any = False
                 while self._can_schedule_prompt_locked():
                     try:
@@ -431,28 +467,19 @@ class FullyAsyncFlowController(FlowController):
                 self._cv.wait(timeout=0.5)
 
     def _generation_worker(self):
-        def flow_callback(genable: GenableItem, generated: dict):
-            try:
-                if isinstance(generated, Exception):
-                    if not self.cfg.genable_allow_errors:
-                        raise generated
-                    generated = []
-
-                with self._cv:
-                    self.flow["pre_train"].put(generated)
-                    self.flow["pre_gen"].ack(genable.meta.pop("ack_pre_id"))
+        def flow_callback(genable: GenableItem, generated: list[EnvTrajectory] | Exception):
+            with self._cv:
+                try:
+                    self._store_rollout_locked(genable, generated)
+                finally:
                     self.running_genables.pop(genable.meta.pop("running_ack_id"), None)
                     self._cv.notify_all()
-            except Exception:
-                with self._cv:
-                    self.running_genables.pop(genable.meta.get("running_ack_id"), None)
-                    self._cv.notify_all()
-                raise
 
         while True:
             with self._cv:
-                while len(self.flow["pre_gen"]) == 0:
-                    self._cv.wait(timeout=0.5)
+                self._cv.wait_for(lambda: len(self.flow["pre_gen"]) > 0 or self._generation_error is not None)
+                if self._generation_error is not None:
+                    return
                 ack_id, data = self.flow["pre_gen"].get()
                 scheduled_version = data.meta.get("scheduled_version", max(self.train_weight_version, 0))
                 self.running_genables[ack_id] = {
@@ -461,11 +488,11 @@ class FullyAsyncFlowController(FlowController):
                 }
                 self._cv.notify_all()
 
-            while self.infer_weight_version < scheduled_version:
-                with self._cv:
-                    if self.infer_weight_version >= scheduled_version:
-                        break
-                    self._cv.wait(timeout=0.5)
+                while self._generation_error is None and self.infer_weight_version < scheduled_version:
+                    self._cv.wait()
+                if self._generation_error is not None:
+                    self.running_genables.pop(ack_id)
+                    return
 
             data.meta["ack_pre_id"] = ack_id
             data.meta["running_ack_id"] = ack_id
@@ -480,8 +507,7 @@ class FullyAsyncFlowController(FlowController):
         trajectories = []
         if PM.world_rank == 0:
             with self._cv:
-                while len(self.flow["pre_train"]) < self.cfg.prompt_per_iter:
-                    self._cv.wait(timeout=0.5)
+                self._wait_for_rollouts_locked(self.cfg.prompt_per_iter)
 
                 for _ in range(self.cfg.prompt_per_iter):
                     ack_id, trajs = self.flow["pre_train"].get()
