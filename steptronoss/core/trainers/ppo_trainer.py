@@ -14,6 +14,7 @@ from steptronoss.core.context_parallel.context_parallel import (
     gather_from_balanced_cp_region,
     scatter_to_balanced_cp_region,
 )
+from steptronoss.core.generators.flow_controller import RolloutGenerationError
 from steptronoss.core.parallel_state import PM, get_vpp_size
 from steptronoss.core.tensor_parallel import vocab_parallel_cross_entropy
 from steptronoss.core.trainers.base_trainer import BaseTrainer
@@ -204,11 +205,18 @@ class PPOTrainer(BaseTrainer):
 
         Data residency: return value should be identical on all DP ranks (global rollout list).
         """
-        all_samples = self.flow_controller.get_train_samples()
-        if PM.world_rank == 0:
-            all_samples = self.adapt_trajs_to_samples(all_samples)
+        try:
+            all_samples = self.flow_controller.get_train_samples()
+        except RolloutGenerationError as error:
+            # Other ranks are already waiting for rank zero's batch.
+            all_samples = error
+        else:
+            if PM.world_rank == 0:
+                all_samples = self.adapt_trajs_to_samples(all_samples)
 
         all_samples = broadcast_tensors(all_samples, src_rank=0, group=None)
+        if isinstance(all_samples, RolloutGenerationError):
+            raise all_samples
         return all_samples
 
     def _group_samples(
