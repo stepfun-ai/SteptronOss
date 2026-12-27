@@ -273,3 +273,19 @@ def test_single_worker_batch_api_after_callback():
     finally:
         worker.shutdown()
     worker.shutdown()
+
+
+def test_single_worker_reports_cancelled_item_and_keeps_serving():
+    class Cancelled(GenableItem):
+        async def generate(self):
+            raise asyncio.CancelledError
+
+    replies = Queue()
+    worker = async_generation.SingleGenerationController()
+    try:
+        worker.submit_with_callback(Cancelled(), callback=lambda _, result: replies.put(result))
+        assert isinstance(replies.get(timeout=2), RuntimeError)
+        worker.submit_with_callback(FakeGeneratable(), callback=lambda _, result: replies.put(result))
+        assert replies.get(timeout=2) == {"ok": True}
+    finally:
+        worker.shutdown()

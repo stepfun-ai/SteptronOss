@@ -40,8 +40,7 @@ class SingleGenerationController:
                 for reader in self._readers:
                     reader.put(None)
 
-    @staticmethod
-    async def work_on_item(item: GenableItem, callback, for_train) -> NoReturn:
+    async def work_on_item(self, item: GenableItem, callback, for_train) -> None:
         try:
             if for_train:
                 if not isinstance(item, TrainableItem):
@@ -49,6 +48,11 @@ class SingleGenerationController:
                 result = await item.generate_for_train()
             else:
                 result = await item.generate()
+        except asyncio.CancelledError:
+            if self._closed:
+                raise
+            # A request cancelled independently must release its parent slot.
+            result = RuntimeError("Generation cancelled")
         except Exception as e:
             import traceback
 
@@ -100,10 +104,16 @@ class SingleGenerationController:
         # Admission is controlled by the parent. Keep accepting submitted
         # work even if every previous generation is waiting on a response.
         tasks = set()
+
+        def completed(task: asyncio.Task):
+            tasks.discard(task)
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.opt(exception=error).error("Generation callback failed")
+
         while (item := await inbox.get()) is not None:
             task = asyncio.create_task(self.work_on_item(*item))
             tasks.add(task)
-            task.add_done_callback(tasks.discard)
+            task.add_done_callback(completed)
 
     def shutdown(self):
         with self._lock:
